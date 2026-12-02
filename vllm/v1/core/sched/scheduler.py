@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import itertools
 import time
+from bisect import bisect_right
 from collections import defaultdict, deque
 from collections.abc import Iterable
 from dataclasses import replace
@@ -2209,19 +2210,6 @@ class Scheduler(SchedulerInterface):
         if self.is_encoder_decoder:
             lo = 0
 
-        cached_inputs = set()
-        if (
-            self.ec_connector is not None
-            and request.ec_transfer_params
-            and not self.is_encoder_decoder
-        ):
-            cached_inputs = {
-                i
-                for i in range(lo, hi)
-                if self.encoder_cache_manager.get_cached_num_encoder_embeds(request, i)
-                == request.get_num_encoder_embeds(i)
-            }
-
         for i in range(lo, hi):
             mm_feature = mm_features[i]
             start_pos = mm_feature.mm_position.offset
@@ -2317,14 +2305,29 @@ class Scheduler(SchedulerInterface):
             if curr_embeds_start == curr_embeds_end:
                 continue
 
-            # Earlier allocations may evict a runner hit. If the connector
-            # still needs to fetch it, retry admission on the next step.
+            # The remote read may still be pending, or an earlier allocation
+            # may have evicted a runner hit that had bypassed admission.
             needs_readmission = (
-                i in cached_inputs
-                and self.ec_connector is not None
+                self.ec_connector is not None
+                and request.ec_transfer_params
+                and not self.is_encoder_decoder
                 and self.ec_connector.requires_encoder_cache_readmission(request, i)
             )
-            if needs_readmission or not self.encoder_cache_manager.can_allocate(
+            if needs_readmission:
+                stop_pos = start_pos
+                embeds_cumsum = mm_feature.mm_position.embeds_cumsum
+                if (
+                    embeds_cumsum is not None
+                    and not self.scheduler_config.disable_chunked_mm_input
+                ):
+                    stop_pos += bisect_right(
+                        embeds_cumsum, curr_embeds_start, start_idx_rel, end_idx_rel
+                    )
+                num_new_tokens = max(
+                    0, min(num_new_tokens, stop_pos - num_computed_tokens)
+                )
+                break
+            if not self.encoder_cache_manager.can_allocate(
                 request, i, encoder_compute_budget, num_embeds_to_schedule
             ):
                 # The encoder cache is full or the encoder budget is exhausted.

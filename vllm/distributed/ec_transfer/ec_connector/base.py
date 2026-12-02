@@ -303,8 +303,8 @@ class ECConnectorBase(ABC):
             num_computed_tokens: tokens already covered by cached KV blocks.
 
         Returns:
-            True if all items are ready or no transfer is needed.
-            False if any items are still in transit (request should be deferred).
+            True if the scheduler can attempt to schedule the request.
+            False if the request must wait or a transfer has failed.
 
         """
         return True
@@ -312,7 +312,7 @@ class ECConnectorBase(ABC):
     def requires_encoder_cache_readmission(
         self, request: "Request", input_id: int
     ) -> bool:
-        """Whether an evicted runner hit needs another admission check."""
+        """Whether this input needs another remote admission check on a runner miss."""
         return False
 
     def start_save_caches(self, **kwargs: Any) -> None:

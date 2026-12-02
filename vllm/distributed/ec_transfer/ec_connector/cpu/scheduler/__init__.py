@@ -302,28 +302,43 @@ class ECCPUScheduler:
         request: "Request",
         num_computed_tokens: int,
     ) -> bool:
-        """Admit a request once its required remote encodings are ready.
+        """Start remote reads and defer if the next token needs a pending item.
 
         Each item has a per-request wait budget that survives transfer retries.
         Unavailable items fall back to local input; without it, the request is
         reported by take_unavailable_requests() for the scheduler to abort.
 
         Returns:
-            True if no item needs to wait for a remote encoding. False if any
-            item is pending or the request must be aborted.
+            Whether the scheduler can attempt to schedule the next token window.
+            The scheduler checks pending items later in that window.
 
         """
         if not request.ec_transfer_params:
             return True
+        scheduler_config = self._vllm_config.scheduler_config
         now = time.monotonic()
         pending = False
         for input_id, feature in enumerate(request.mm_features):
             try:
-                if not self._admit_item(request, input_id, num_computed_tokens, now):
-                    pending = True
+                if self._admit_item(request, input_id, num_computed_tokens, now):
+                    continue
             except _RemoteUnavailable as error:
                 if not self._fail_or_fallback(request, feature, str(error)):
                     return False
+                continue
+            if not scheduler_config.enable_chunked_prefill:
+                pending = True
+                continue
+            pos = feature.mm_position
+            relative_token = num_computed_tokens - pos.offset
+            if 0 <= relative_token < pos.length:
+                if scheduler_config.disable_chunked_mm_input:
+                    pending = True
+                else:
+                    start, end = pos.get_embeds_indices_in_range(
+                        relative_token, relative_token + 1
+                    )
+                    pending |= start != end
         return not pending
 
     def _admit_item(

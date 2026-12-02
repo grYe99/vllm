@@ -8,6 +8,8 @@ import torch
 
 import vllm.distributed.ec_transfer.ec_connector.cpu.scheduler as sched_mod
 from tests.v1.ec_connector.unit.utils import create_ec_vllm_config
+from vllm.distributed.ec_transfer.ec_connector.cpu.common import ECCPUConnectorMetadata
+from vllm.distributed.ec_transfer.ec_connector.cpu.connector import ECCPUConnector
 from vllm.distributed.ec_transfer.ec_connector.cpu.ec_shared_region import (
     ECSharedRegion,
 )
@@ -556,3 +558,112 @@ def test_peer_down_frees_blocks_once_the_read_settles(monkeypatch):
     assert s._cache.get("h1") is None
     assert s._orphaned_xfers == []
     s.shutdown()
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    ("chunked_prefill", "atomic_mm", "async_scheduling", "first_chunk"),
+    [
+        (True, False, False, 12),
+        (True, False, True, 12),
+        (True, True, False, 8),
+        (False, False, False, 0),
+    ],
+)
+def test_remote_reads_gate_only_the_embeddings_needed_for_prefill(
+    monkeypatch, tmp_path, chunked_prefill, atomic_mm, async_scheduling, first_chunk
+):
+    from transformers import OPTConfig
+
+    from tests.v1.core.utils import create_requests, create_scheduler
+    from vllm.config import ECTransferConfig
+
+    session = _FakeSession()
+
+    def setup_transport(connector_scheduler, _config):
+        connector_scheduler._transport = _FakeTransport()
+        connector_scheduler._sessions[("h", 1)] = session
+
+    monkeypatch.setattr(ECCPUScheduler, "_setup_nixl", setup_transport)
+    OPTConfig(architectures=["OPTForCausalLM"]).save_pretrained(tmp_path)
+    scheduler = create_scheduler(
+        model=str(tmp_path),
+        skip_tokenizer_init=True,
+        max_model_len=128,
+        max_num_batched_tokens=128,
+        enable_chunked_prefill=chunked_prefill,
+        disable_chunked_mm_input=atomic_mm,
+        async_scheduling=async_scheduling,
+        use_ec_connector=ECTransferConfig(
+            ec_connector="ECCPUConnector",
+            ec_role="ec_consumer",
+            ec_connector_extra_config={"ec_enable_p2p": True, "ec_cpu_bytes": 1 << 20},
+        ),
+    )
+    (request,) = create_requests(
+        num_requests=1,
+        num_tokens=32,
+        mm_hashes_list=[["early", "late"]],
+        mm_positions=[
+            [
+                PlaceholderRange(offset=0, length=2),
+                PlaceholderRange(
+                    offset=8,
+                    length=8,
+                    is_embed=torch.tensor([False] * 4 + [True] * 4),
+                ),
+            ]
+        ],
+    )
+    connector = scheduler.ec_connector
+    assert isinstance(connector, ECCPUConnector)
+    # Supply an encoder budget without loading an HF multimodal processor.
+    scheduler.max_num_encoder_input_tokens = 16
+    scheduler.encoder_cache_manager = EncoderCacheManager(cache_size=16)
+    connector.bind_encoder_cache_query(
+        scheduler.encoder_cache_manager.get_cached_num_encoder_embeds
+    )
+    connector_scheduler = connector.connector_scheduler
+    assert connector_scheduler is not None
+    width = scheduler.vllm_config.model_config.get_inputs_embeds_size()
+    block_bytes = connector_scheduler._region.block_size_bytes
+    request.ec_transfer_params = {}
+    for feature in request.mm_features:
+        num_embeds = feature.mm_position.get_num_embeds()
+        request.ec_transfer_params[feature.identifier] = {
+            "peer_host": "h",
+            "peer_port": 1,
+            "shape": [num_embeds, width],
+            "size_bytes": num_embeds * block_bytes,
+        }
+        feature.data = None
+
+    try:
+        scheduler.add_request(request)
+        pending = scheduler.schedule()
+        assert pending.num_scheduled_tokens == {}
+        assert session.started == ["early", "late"]
+
+        session._results.completed.add("early")
+        partial = scheduler.schedule()
+        assert partial.num_scheduled_tokens.get(request.request_id, 0) == first_chunk
+        assert partial.scheduled_encoder_inputs == {}
+        metadata = partial.ec_connector_metadata
+        assert isinstance(metadata, ECCPUConnectorMetadata)
+        assert list(metadata.loads) == (["early"] if first_chunk else [])
+
+        waiting = scheduler.schedule()
+        assert waiting.num_scheduled_tokens == {}
+        metadata = waiting.ec_connector_metadata
+        assert isinstance(metadata, ECCPUConnectorMetadata)
+        assert metadata.loads == {}
+
+        session._results.completed.add("late")
+        remaining = scheduler.schedule()
+        assert remaining.num_scheduled_tokens[request.request_id] == 32 - first_chunk
+        assert remaining.scheduled_encoder_inputs == {}
+        metadata = remaining.ec_connector_metadata
+        assert isinstance(metadata, ECCPUConnectorMetadata)
+        assert list(metadata.loads) == (["late"] if first_chunk else ["early", "late"])
+    finally:
+        scheduler.shutdown()

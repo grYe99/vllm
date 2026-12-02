@@ -7,7 +7,7 @@ from unittest.mock import Mock
 
 import torch
 
-from vllm.config import ModelConfig, VllmConfig
+from vllm.config import ModelConfig, SchedulerConfig, VllmConfig
 from vllm.config.ec_events import ECEventsConfig
 from vllm.config.ec_transfer import ECRole, ECTransferConfig
 from vllm.config.parallel import ParallelConfig
@@ -79,6 +79,7 @@ def create_ec_vllm_config(
     vllm_config = Mock(spec=VllmConfig)
     vllm_config.ec_transfer_config = ec_transfer_config
     vllm_config.parallel_config = parallel_config
+    vllm_config.scheduler_config = SchedulerConfig.default_factory()
     vllm_config.model_config = model_config
     vllm_config.ec_events_config = ec_events_config
     vllm_config.instance_id = f"ec-test-{uuid.uuid4()}"
