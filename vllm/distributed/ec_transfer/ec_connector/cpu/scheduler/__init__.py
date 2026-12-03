@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Any
 
 import torch
 
+from vllm.distributed.ec_transfer import ec_trace  # diag-only
 from vllm.distributed.ec_transfer.ec_connector.cpu.common import (
     ECCPUConnectorMetadata,
     ECCPUWorkerMetadata,
@@ -259,6 +260,14 @@ class ECCPUScheduler:
         feature = request.mm_features[input_id]
         mm_hash = feature.identifier
         entry = self._cache.get(mm_hash)
+        _ok = (
+            entry is not None
+            and entry.ready
+            and entry.shape is not None
+            and entry.shape[0] == feature.mm_position.get_num_embeds()
+        )
+        ec_trace.event(  # diag-only
+            "reserve", req=request.request_id, h=mm_hash, ok=_ok)
         if entry is None or not entry.ready or entry.shape is None:
             return False
         if entry.shape[0] != feature.mm_position.get_num_embeds():
@@ -327,6 +336,18 @@ class ECCPUScheduler:
         return self._nixl_consumer_admit(request, num_computed_tokens)
 
     def _nixl_consumer_admit(
+        self,
+        request: "Request",
+        num_computed_tokens: int,
+    ) -> bool:
+        _t0 = time.monotonic_ns()  # diag-only
+        _ok = self._nixl_consumer_admit_inner(request, num_computed_tokens)
+        ec_trace.event(  # diag-only
+            "pd_admit", req=request.request_id, ok=_ok,
+            dur_us=(time.monotonic_ns() - _t0) // 1000)
+        return _ok
+
+    def _nixl_consumer_admit_inner(
         self,
         request: "Request",
         num_computed_tokens: int,
@@ -562,6 +583,7 @@ class ECCPUScheduler:
             self._in_flight.discard(mm_hash)
             self._cache.mark_ready(mm_hash)
             self._step_completed.add(mm_hash)
+            ec_trace.event("pread_done", h=mm_hash)  # diag-only
             logger.debug("EC consumer: NIXL xfer complete mm_hash=%s", mm_hash)
         for mm_hash in r.tombstoned:
             self._in_flight.discard(mm_hash)
@@ -775,7 +797,12 @@ class ECCPUScheduler:
             return False, None
 
         try:
-            return False, self._build_transfer_params(request)
+            _t0 = time.monotonic_ns()  # diag-only
+            _params = self._build_transfer_params(request)
+            ec_trace.event(  # diag-only
+                "pub_built", req=request.request_id, n=len(_params),
+                dur_us=(time.monotonic_ns() - _t0) // 1000)
+            return False, _params
         finally:
             for mm_hash in self._publication_pins.pop(request.request_id, ()):
                 self._cache.unpin(mm_hash)

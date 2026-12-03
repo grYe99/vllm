@@ -4,6 +4,7 @@
 import asyncio
 import itertools
 import time
+from vllm.distributed.ec_transfer import ec_trace  # diag-only
 from collections.abc import AsyncGenerator, AsyncIterator
 from collections.abc import Sequence as GenericSequence
 from http import HTTPStatus
@@ -309,9 +310,18 @@ class OpenAIServingChat(GenerateBaseServing):
                     "messages must be a non-empty list.", parameter="messages"
                 )
             )
-        return await self._with_kv_transfer_rejection_cleanup(
-            self._create_chat_completion(request, raw_request), request, raw_request
-        )
+        _rid = None  # diag-only
+        if raw_request is not None:  # diag-only
+            _rid = raw_request.headers.get("x-request-id") or request.request_id
+            ec_trace.event("api_recv", req=_rid)
+        _t0 = time.monotonic_ns()  # diag-only
+        try:  # diag-only
+            return await self._with_kv_transfer_rejection_cleanup(
+                self._create_chat_completion(request, raw_request), request, raw_request
+            )
+        finally:  # diag-only
+            ec_trace.event("api_done", req=_rid,
+                           dur_us=(time.monotonic_ns() - _t0) // 1000)
 
     async def _create_chat_completion(
         self,
@@ -325,7 +335,13 @@ class OpenAIServingChat(GenerateBaseServing):
         parser: Parser | None = None
         if self.parser_cls is not None:
             parser = self._make_parser(request, tokenizer, chat_template_kwargs)
+        _t0 = time.monotonic_ns()  # diag-only
         result = await self.render_chat_request(request)
+        ec_trace.event(  # diag-only
+            "api_render",
+            req=(raw_request.headers.get("x-request-id") if raw_request is not None
+                 else request.request_id),
+            dur_us=(time.monotonic_ns() - _t0) // 1000)
         if isinstance(result, ErrorResponse):
             return result
 

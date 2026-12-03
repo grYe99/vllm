@@ -16,6 +16,7 @@ import torch
 
 from vllm.config import VllmConfig
 from vllm.config.compilation import CUDAGraphMode
+from vllm.distributed.ec_transfer import ec_trace  # diag-only
 from vllm.logger import init_logger
 from vllm.sequence import IntermediateTensors
 from vllm.utils.gc_utils import freeze_gc_for_cudagraph_capture
@@ -154,6 +155,9 @@ class MMEncoderModelRunner(GPUModelRunner):
             )
 
         scheduled_encoder_inputs = scheduler_output.scheduled_encoder_inputs
+        ec_trace.event(  # diag-only
+            "enc_exec", n=len(scheduled_encoder_inputs),
+            toks=scheduler_output.total_num_scheduled_tokens)
         if self.lora_config is not None:
             set_active_mm_loras(
                 model=self.model,

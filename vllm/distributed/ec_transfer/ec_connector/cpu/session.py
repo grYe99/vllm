@@ -33,6 +33,7 @@ from typing import Any
 
 import msgspec
 
+from vllm.distributed.ec_transfer import ec_trace  # diag-only
 from vllm.distributed.ec_transfer.ec_connector.cpu.control.zmq import (
     ZmqClientConnection,
     ZmqClientTransport,
@@ -308,7 +309,11 @@ class ProducerSession:
             except (msgspec.DecodeError, msgspec.ValidationError):
                 logger.warning("EC Connector: dropped malformed XferReq")
                 continue
+            _t0 = time.monotonic_ns()  # diag-only
             ack = self._grant_or_nack(req)
+            ec_trace.event(  # diag-only
+                "px_ack", h=req.mm_hash, st=ack.status.name,
+                dur_us=(time.monotonic_ns() - _t0) // 1000)
             self._transport.send(identity, self._req_encoder.encode(ack))
 
         self._drain_notifs()
@@ -388,6 +393,7 @@ class ProducerSession:
                 xfer = self._active_xfers.pop(key, None)
                 if xfer is not None:
                     self._cache.unpin(xfer.mm_hash)
+                    ec_trace.event("px_read_done", h=xfer.mm_hash)  # diag-only
                     logger.debug(
                         "EC producer: NIXL READ completed mm_hash=%s key=%s",
                         xfer.mm_hash,
@@ -475,6 +481,7 @@ class ConsumerSession:
         self, mm_hash: str, block_indices: list[int], deadline: float
     ) -> None:
         """Create a ConsumerXfer and send the XferReq over the connection."""
+        ec_trace.event("cx_start", h=mm_hash)  # diag-only
         xfer = ConsumerXfer(
             mm_hash=mm_hash,
             block_indices=block_indices,
@@ -546,6 +553,7 @@ class ConsumerSession:
         self._drain_quarantine(now)
 
     def _dispatch_ack(self, ack: XferAck) -> None:
+        ec_trace.event("cx_ack", h=ack.mm_hash, st=ack.status.name)  # diag-only
         xfer = self._xfers.get(ack.mm_hash)
         if xfer is None or xfer.transfer_handle is not None:
             return  # unknown mm_hash or duplicate ack

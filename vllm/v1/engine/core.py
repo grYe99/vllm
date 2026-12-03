@@ -100,6 +100,7 @@ from vllm.v1.engine import (
     UtilityOutput,
     UtilityResult,
 )
+from vllm.distributed.ec_transfer import ec_trace  # diag-only
 from vllm.v1.engine.tensor_ipc import TensorIpcReceiver
 from vllm.v1.engine.utils import (
     EngineHandshakeMetadata,
@@ -601,6 +602,7 @@ class EngineCore:
             )
 
         self.scheduler.add_request(request)
+        ec_trace.event("ec_add", req=request.request_id)  # diag-only
         if request.abort_immediately:
             # Immediately abort so the connector's request_finished hook runs
             # to free any pre-admission KV-transfer resources.
@@ -719,7 +721,19 @@ class EngineCore:
         # or finished and not yet removed from the batch.
         if not self.scheduler.has_requests():
             return {}, False
+        _t_sched = time.monotonic_ns()  # diag-only
         scheduler_output = self.scheduler.schedule(self._should_throttle_prefills())
+        _t_sched_done = time.monotonic_ns()  # diag-only
+        _sched_tokens = scheduler_output.total_num_scheduled_tokens
+        if _sched_tokens > 0:  # diag-only
+            ec_trace.event(
+                "ec_sched", dur_us=(_t_sched_done - _t_sched) // 1000,
+                toks=_sched_tokens,
+                reqs=list(scheduler_output.num_scheduled_tokens))
+        else:  # diag-only: sample the idle tick period
+            self.__dict__["_ec40_ticks"] = self.__dict__.get("_ec40_ticks", 0) + 1
+            if self.__dict__["_ec40_ticks"] % 64 == 1:
+                ec_trace.event("ec_tick", dur_us=(_t_sched_done - _t_sched) // 1000)
         if scheduler_output.total_num_scheduled_tokens > 0:
             self.num_executed_steps += 1
         future = self.model_executor.execute_model(scheduler_output, non_block=True)
@@ -728,14 +742,22 @@ class EngineCore:
             model_output = self._wait_for_output(future)
             if model_output is None:
                 model_output = self.model_executor.sample_tokens(grammar_output)
+        if _sched_tokens > 0:  # diag-only
+            ec_trace.event("ec_exec", dur_us=(time.monotonic_ns() - _t_sched_done) // 1000)
         iteration_details = self._untimed_iteration_details(scheduler_output)
 
         # Before processing the model output, process any aborts that happened
         # during the model execution.
         self._process_aborts_queue()
+        _t_upd = time.monotonic_ns()  # diag-only
         engine_core_outputs = self.scheduler.update_from_output(
             scheduler_output, model_output
         )
+        if _sched_tokens > 0:  # diag-only
+            _fin = sorted(next(iter(engine_core_outputs.values())).finished_requests or ()) \
+                if engine_core_outputs else ()
+            ec_trace.event("ec_upd", dur_us=(time.monotonic_ns() - _t_upd) // 1000,
+                           fin=_fin)
         self._attach_iteration_details(engine_core_outputs, iteration_details)
         self._attach_weight_version(engine_core_outputs)
 
@@ -2331,8 +2353,13 @@ class EngineCoreProc(EngineCore):
                     request: Any
                     if request_type == EngineCoreRequestType.ADD:
                         req: EngineCoreRequest = add_request_decoder.decode(data_frames)
+                        _t0 = time.monotonic_ns()  # diag-only
+                        ec_trace.event("ec_recv", req=req.request_id)
                         try:
                             request = self.preprocess_add_request(req)
+                            ec_trace.event(  # diag-only
+                                "ec_preproc", req=req.request_id,
+                                dur_us=(time.monotonic_ns() - _t0) // 1000)
                         except MultiModalCacheMissError as e:
                             # P0/P1 shadow drift -- return a retryable signal (P0
                             # drops the stale entry, client resends with data).
@@ -2410,6 +2437,11 @@ class EngineCoreProc(EngineCore):
                 assert not isinstance(output, bytes)
                 client_index, outputs = output
                 outputs.engine_index = engine_index
+                if outputs.outputs or outputs.finished_requests:  # diag-only
+                    ec_trace.event(
+                        "ec_outq",
+                        ids=[o.request_id for o in outputs.outputs],
+                        fin=sorted(outputs.finished_requests or ()))
 
                 if client_index == -1:
                     # Don't reuse buffer for coordinator message

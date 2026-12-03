@@ -32,6 +32,7 @@ from vllm.tracing import (
 )
 from vllm.utils import length_from_prompt_token_ids_or_embeds
 from vllm.utils.gc_utils import gc_untrack
+from vllm.distributed.ec_transfer import ec_trace  # diag-only
 from vllm.v1.engine import EngineCoreOutput, EngineCoreRequest, FinishReason
 from vllm.v1.engine.detokenizer import IncrementalDetokenizer
 from vllm.v1.engine.logprobs import LogprobsProcessor
@@ -830,6 +831,7 @@ class OutputProcessor:
             if req_state.is_prefilling:
                 req_state.observe_prefill(engine_core_output)
                 req_state.is_prefilling = False
+                ec_trace.event("front_out", req=req_id)  # diag-only
 
             if engine_core_output.spec_decode_metrics is not None:
                 req_state.spec_decode_metrics = engine_core_output.spec_decode_metrics

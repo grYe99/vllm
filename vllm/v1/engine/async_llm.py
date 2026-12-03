@@ -4,6 +4,7 @@ import asyncio
 import os
 import socket
 import time
+from vllm.distributed.ec_transfer import ec_trace  # diag-only
 from collections.abc import AsyncGenerator, Iterable, Mapping
 from copy import copy
 from functools import partial
@@ -614,6 +615,7 @@ class AsyncLLM(EngineClient):
 
         # Add the EngineCoreRequest to EngineCore (separate process).
         await self.engine_core.add_request_async(request)
+        ec_trace.event("api_submit", req=request.request_id)  # diag-only
 
         if self.log_requests:
             logger.info("Added request %s.", request.request_id)

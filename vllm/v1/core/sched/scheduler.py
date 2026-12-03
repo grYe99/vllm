@@ -22,6 +22,7 @@ from vllm.distributed.ec_transfer.ec_connector.factory import ECConnectorFactory
 from vllm.distributed.ec_transfer.ec_connector.metrics import ECConnectorStats
 from vllm.distributed.ec_transfer.ec_connector.utils import PlaceholderMetadataResolver
 from vllm.distributed.ec_transfer.ec_events import ECCacheEvent, ECEventBatch
+from vllm.distributed.ec_transfer import ec_trace  # diag-only
 from vllm.distributed.kv_events import EventPublisherFactory, KVEventBatch
 from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
 from vllm.distributed.kv_transfer.kv_connector.utils import MROPE_POSITION_DELTA_KEY
@@ -3236,6 +3237,11 @@ class Scheduler(SchedulerInterface):
                 self.connector.on_new_request(request)
             self._enqueue_waiting_request(request)
             self.requests[request.request_id] = request
+            ec_trace.event(  # diag-only
+                "req_arrival", req=request.request_id,
+                ptok=request.num_prompt_tokens,
+                mm=[f.identifier for f in request.mm_features or ()],
+                ecp=bool(request.ec_transfer_params))
             if self.spec_decode_metrics_level != "none":
                 request.spec_decode_metrics = RequestSpecDecodeMetrics.new(
                     self.num_spec_tokens
@@ -3340,8 +3346,13 @@ class Scheduler(SchedulerInterface):
         # save_caches()) and emit ec_transfer_params for the response body.
         ec_xfer_params: dict[str, Any] | None = None
         if self.ec_connector is not None:
+            _t0 = time.monotonic_ns()  # diag-only
             ec_delay_free, ec_xfer_params = self.ec_connector.request_finished(request)
             connector_delay_free_blocks |= ec_delay_free
+            ec_trace.event(  # diag-only
+                "req_freed", req=request.request_id,
+                dur_us=(time.monotonic_ns() - _t0) // 1000,
+                pub=bool(ec_xfer_params))
 
         self.encoder_cache_manager.free(request)
         self._pending_encoder_input_ids.pop(request.request_id, None)
