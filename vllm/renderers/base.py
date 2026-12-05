@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import asyncio
 import copy
+import os
 import time
 import weakref
 from abc import ABC, abstractmethod
@@ -1156,6 +1157,17 @@ class BaseRenderer(ABC, Generic[_T]):
     ) -> "MultiModalInput":
         self._drain_mm_cache_invalidations()
         mm_processor = self.get_mm_processor()
+
+        # FMI measurement prototype (issue #42 Phase 2): expose the sender
+        # cache to the content parser's pre-decode probe, once per renderer.
+        if not getattr(self, "_fmi_probe_done", False):
+            self._fmi_probe_done = True
+            if self._mm_processor_cache is not None and os.environ.get(
+                "FMI_SKIP_DECODE"
+            ):
+                from vllm.renderers.chat_utils import content_parser as _fmi_cp
+
+                _fmi_cp._fmi_init(self._mm_processor_cache, mm_processor)
 
         mm_req_id = f"renderer{self.api_process_rank}-mm-{self._mm_req_counter.inc(1)}"
 

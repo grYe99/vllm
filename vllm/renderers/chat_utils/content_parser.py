@@ -24,6 +24,116 @@ from vllm.renderers.embed_utils import (
 
 from .types import InputAudio, ModalityStr, MultiModalEmbedsPayload
 
+# --- FMI measurement prototype (issue #42 Phase 2, env FMI_SKIP_DECODE) ---
+# Pre-decode sender-cache probe for inline data-URL images without a caller
+# uuid: compute the `content:` cache key from the base64-decoded bytes
+# (header-only PIL open, no pixel decode) and, on a hit, return the
+# not-yet-decoded media so the PIL decode is skipped entirely -- the
+# processor drops the data on a hit anyway. Falls back to the normal fetch
+# whenever anything deviates from the plain configuration.
+import io as _fmi_io
+import pybase64 as _fmi_b64
+
+from vllm.multimodal.hasher import MultiModalHasher as _FMIHasher
+from vllm.multimodal.image import _has_transparency as _fmi_has_transparency
+from vllm.multimodal.media import MediaWithBytes as _FMIMediaWithBytes
+from vllm.multimodal.media.connector import (
+    global_thread_pool as _fmi_thread_pool,
+)
+from vllm.multimodal.processing.inputs import (
+    _MM_HASH_TAG_CONTENT as _FMI_TAG_CONTENT,
+)
+
+_FMI_CACHE = None
+_FMI_ALGO = None
+_FMI_MODEL_ID = None
+_FMI_PROBES = 0
+_FMI_HITS = 0
+
+
+def _fmi_init(cache, mm_processor) -> None:
+    """One-time wiring from BaseRenderer._process_multimodal (env-gated)."""
+    global _FMI_CACHE, _FMI_ALGO, _FMI_MODEL_ID
+    _FMI_CACHE = cache
+    _FMI_ALGO = mm_processor.info.ctx.get_mm_config().mm_hasher_algorithm
+    _FMI_MODEL_ID = mm_processor.info.model_id
+
+
+def _fmi_probe_content_hit(image_io, url: str):
+    """Return a not-yet-decoded MediaWithBytes whose sender-cache content
+    key is already present, or None to fall back to the normal fetch.
+
+    Replicates ImageMediaIO.load_base64/load_bytes validation order; any
+    validation failure or non-trivial configuration returns None so the
+    normal path runs (and raises the proper errors itself).
+    """
+    from PIL import Image as _FMIImage
+
+    if _FMI_CACHE is None or url is None:
+        return None
+    if url[:5].lower() != "data:":
+        return None
+    data_spec, sep, data = url[5:].partition(",")
+    if not sep:
+        return None
+    media_type, sep2, encoding = data_spec.rpartition(";")
+    if not sep2 or encoding != "base64":
+        return None
+    media_type = media_type.partition(";")[0]
+    if media_type not in ("", "image/png", "image/jpeg", "image/jpg",
+                          "image/webp"):
+        # Other MIME types: let the normal path decide (probe is scoped to
+        # the formats the Phase 1/2 workloads exercise).
+        return None
+    try:
+        image_io._validate_base64_size(data)
+        raw = _fmi_b64.b64decode(data, validate=True)
+        image_io._validate_encoded_size(len(raw))
+        image = _FMIImage.open(_fmi_io.BytesIO(raw))  # header only
+        w, h = image.size
+        max_pixels = envs.VLLM_MAX_IMAGE_PIXELS
+        if max_pixels > 0 and w * h > max_pixels:
+            return None
+        if image_io.image_backend != "pil":
+            return None
+        to_mode = image_io.image_mode
+        if to_mode is None:
+            mode_converted = False
+        elif to_mode == "RGB" and _fmi_has_transparency(image):
+            mode_converted = True
+        else:
+            mode_converted = image.mode != to_mode
+        io_config = image_io._io_config(mode_converted)
+        # Hash (and, on a hit, return) a MediaWithBytes carrying an
+        # in-memory 1x1 sentinel image instead of the file-backed lazy
+        # image: Pillow's getexif() on a lazy PNG forces a full pixel
+        # decode, while the digest only reads the EXIF ImageID (empty on
+        # the sentinel -> io_config/original_bytes branch, byte-identical
+        # to the normal path for EXIF-less images). Images carrying an
+        # EXIF ImageID hash differently on the normal path; for those the
+        # probe key misses and the normal fetch runs.
+        sentinel = _FMIImage.new("RGB", (1, 1))
+        item = _FMIMediaWithBytes(sentinel, raw, io_config)
+        key = _FMI_TAG_CONTENT + _FMIHasher.hash_kwargs(
+            _FMI_ALGO, model_id=_FMI_MODEL_ID, image=item)
+    except Exception:
+        return None
+    try:
+        if not _FMI_CACHE.is_cached_item(key):
+            return None
+    except Exception:
+        return None
+    global _FMI_PROBES, _FMI_HITS
+    _FMI_PROBES += 1
+    _FMI_HITS += 1
+    if _FMI_HITS == 1 or _FMI_HITS % 500 == 0:
+        import logging as _fmi_logging
+
+        _fmi_logging.getLogger("vllm.fmi_probe").warning(
+            "FMI probe: probes=%d hits=%d", _FMI_PROBES, _FMI_HITS)
+    return item
+# --- end FMI measurement prototype ---
+
 if TYPE_CHECKING:
     from .item_tracker import AsyncMultiModalItemTracker, MultiModalItemTracker
 
@@ -408,6 +518,21 @@ class AsyncMultiModalContentParser(BaseMultiModalContentParser):
         return tensor, None
 
     async def _image_with_uuid_async(self, image_url: str | None, uuid: str | None):
+        if image_url and uuid is None and _FMI_CACHE is not None:
+            # FMI prototype: pre-decode content-hit probe for inline data
+            # URLs (skip fetch+decode when the sender cache already holds
+            # the item; conservative fallback otherwise). The probe does
+            # blocking CPU work (b64decode + hash), so it must run in the
+            # media thread pool -- never synchronously on the event loop.
+            loop = asyncio.get_running_loop()
+            hit = await loop.run_in_executor(
+                _fmi_thread_pool,
+                _fmi_probe_content_hit,
+                self._connector._image_io("RGB"),
+                image_url,
+            )
+            if hit is not None:
+                return hit, uuid
         image = (
             await self._connector.fetch_image_async(image_url) if image_url else None
         )
