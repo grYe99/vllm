@@ -1949,6 +1949,51 @@ mod tests {
         )
     }
 
+    pub(super) const AUDIO_PAD_ID: u32 = 151_676;
+
+    pub(super) fn qwen3_asr_info() -> MultimodalModelInfo {
+        let context = MultimodalModelContext {
+            model_id: "Qwen/Qwen3-ASR-1.7B".to_string(),
+            model_type: Some("qwen3_asr".to_string()),
+            config: serde_json::json!({"model_type": "qwen3_asr"}),
+            tokenizer: TokenizerResolver(Arc::new(
+                TestTokenizer::new().with_regular_token("<|audio_pad|>", AUDIO_PAD_ID),
+            )),
+        };
+
+        from_context(
+            context,
+            PreProcessorConfig::default(),
+            PreProcessorConfig::default(),
+            PreProcessorConfig::default(),
+            HashMap::new(),
+        )
+        .unwrap()
+        .expect("Qwen3-ASR multimodal support")
+    }
+
+    /// A minimal 16-bit mono WAV container around `samples`.
+    pub(super) fn wav_i16_mono(sample_rate: u32, samples: &[i16]) -> Vec<u8> {
+        let data_bytes = samples.len() as u32 * 2;
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"RIFF");
+        bytes.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+        bytes.extend_from_slice(b"WAVEfmt ");
+        bytes.extend_from_slice(&16_u32.to_le_bytes());
+        bytes.extend_from_slice(&1_u16.to_le_bytes());
+        bytes.extend_from_slice(&1_u16.to_le_bytes());
+        bytes.extend_from_slice(&sample_rate.to_le_bytes());
+        bytes.extend_from_slice(&(sample_rate * 2).to_le_bytes());
+        bytes.extend_from_slice(&2_u16.to_le_bytes());
+        bytes.extend_from_slice(&16_u16.to_le_bytes());
+        bytes.extend_from_slice(b"data");
+        bytes.extend_from_slice(&data_bytes.to_le_bytes());
+        for sample in samples {
+            bytes.extend_from_slice(&sample.to_le_bytes());
+        }
+        bytes
+    }
+
     /// A processor that handles the alpha channel itself gets the image as
     /// decoded; every other one gets it composited over white.
     #[tokio::test]

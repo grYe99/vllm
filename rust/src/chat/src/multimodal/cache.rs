@@ -142,13 +142,20 @@ pub(super) fn is_address_item(item: &MmKwargsItem) -> bool {
 
 #[cfg(test)]
 pub(super) mod tests {
-    use llm_multimodal::{FrameSampling, MediaContentPart, TransparencyPolicy, hasher};
+    use llm_multimodal::{
+        FrameSampling, MediaContentPart, MediaSource, TransparencyPolicy, hasher,
+    };
     use thiserror_ext::AsReport as _;
     use vllm_engine_core_client::protocol::dtype::ModelDtype;
-    use vllm_engine_core_client::protocol::multimodal::{MmFeatures, MmKwargValue, MmKwargsItem};
+    use vllm_engine_core_client::protocol::multimodal::{
+        MmBatchedField, MmFeatures, MmField, MmFieldElem, MmKwargValue, MmKwargsItem,
+    };
+    use vllm_engine_core_client::protocol::tensor::WireTensor;
 
+    use super::super::RawMediaInput;
     use super::super::tests::{
-        QWEN3_IMAGE_PAD_ID, kimi_k3_info, muse_spark_info, nemotron_omni_info, qwen3_vl_info,
+        QWEN3_IMAGE_PAD_ID, QWEN3_VIDEO_PAD_ID, kimi_k3_info, muse_spark_info, nemotron_omni_info,
+        qwen3_asr_info, qwen3_vl_info, wav_i16_mono,
     };
     use super::*;
 
@@ -576,6 +583,152 @@ pub(super) mod tests {
         .await
         .unwrap_err();
         assert!(err.kind().is_invalid_request());
+    }
+
+    /// A cache whose ring fits only the seeded entry: the next put reclaims it
+    /// once the engine's workers have read it, then falls back to inline.
+    fn tiny_shm_cache(data_buffer_size: usize) -> MmProcessorCache {
+        let cache = MmProcessorCache::create(vllm_mm_cache::MmCacheConfig {
+            shm_name: vllm_mm_cache::MmCacheConfig::unique_shm_name(),
+            data_buffer_size,
+            max_object_size: 4 * 1024 * 1024,
+        })
+        .expect("shm cache should be created");
+        cache.set_n_readers(1);
+        cache
+    }
+
+    /// One tensor item of `elems` f32 values, for puts that must not fit.
+    fn tensor_item(elems: usize) -> MmKwargsItem {
+        MmKwargsItem::from([(
+            "pixel_values".to_string(),
+            MmFieldElem {
+                data: Some(MmKwargValue::Tensor(
+                    WireTensor::from_f32(vec![elems], vec![1.0; elems]).unwrap(),
+                )),
+                field: MmField::Batched(MmBatchedField { keep_on_cpu: false }),
+            },
+        )])
+    }
+
+    /// A warm UUID entry evicted between `fetch_raw_media`'s read-only
+    /// `is_cached` probe and the modality's `get_cached` lookup must reject a
+    /// UUID-only reference with the cache-miss error instead of serving stale
+    /// data or panicking.
+    ///
+    /// The eviction is deterministic: every probe runs in `fetch_raw_media`
+    /// before any media is prepared, and the request's own cold image is put
+    /// while images are prepared, before the video lane's lookup. The tiny
+    /// ring cannot hold the image, so that put reclaims the fully-read video
+    /// entry and then falls back to inline.
+    #[tokio::test]
+    async fn eviction_between_probe_and_lookup_rejects_uuid_only_video() {
+        let info = qwen3_vl_info();
+        let parts = || {
+            vec![
+                img_url(format!("data:image/png;base64,{TEST_PNG_BASE64}"), None),
+                vid_url("", Some("vid-1"), Some(1.0)),
+            ]
+        };
+        let tokens = [1, QWEN3_IMAGE_PAD_ID, 2, QWEN3_VIDEO_PAD_ID, 3];
+
+        // Control: with room for the image, its put needs no reclaim and the
+        // video entry survives to the lookup.
+        let roomy = test_shm_cache();
+        let (vid, _) = seed(&info, &roomy, "uuid:vid-1@fps=1", Modality::Video);
+        let feats = prepare_with(&info, parts(), &tokens, Some(&roomy)).await.unwrap();
+        assert_eq!(feats[1].mm_hash.as_deref(), Some("uuid:vid-1@fps=1"));
+        assert_eq!(
+            address_of(feats[1].data.as_ref().unwrap()),
+            address_of(&vid)
+        );
+
+        // Race: the fully-read entry is reclaimed by the image's put after
+        // the probe reported it warm.
+        let tiny = tiny_shm_cache(512);
+        seed(&info, &tiny, "uuid:vid-1@fps=1", Modality::Video);
+        assert!(tiny.simulate_reader_read("uuid:vid-1@fps=1"));
+        let error = prepare_with(&info, parts(), &tokens, Some(&tiny)).await.unwrap_err();
+        assert!(error.kind().is_invalid_request());
+        assert_eq!(
+            error.to_report_string(),
+            "Cache miss for video at index 0 but data is not provided."
+        );
+    }
+
+    /// A warm UUID entry evicted after the probe whose part still carries
+    /// data must fall back to fetching, decoding, and preprocessing the
+    /// deferred bytes, and re-enter the cache under the same UUID key.
+    ///
+    /// The reclaim is staged the way a concurrent request's put would do it:
+    /// the probe runs first through `fetch_raw_media`, the entry is evicted
+    /// behind it, and only then does the lookup run.
+    #[tokio::test]
+    async fn eviction_between_probe_and_lookup_refetches_uuid_audio_with_data() {
+        let shm = tiny_shm_cache(256 * 1024);
+        let info = qwen3_asr_info();
+        let part = |data: Vec<u8>| MediaContentPart::AudioData {
+            data,
+            mime_type: Some("audio/wav".to_string()),
+            uuid: Some("aud-1".to_string()),
+        };
+
+        seed(&info, &shm, "uuid:aud-1", Modality::Audio);
+        assert!(shm.simulate_reader_read("uuid:aud-1"));
+
+        // The warm probe defers the fetch, keeping the inline bytes.
+        let fetched = info
+            .fetch_raw_media(vec![part(wav_i16_mono(16_000, &[0; 1_600]))], Some(&shm))
+            .await
+            .unwrap();
+        let audios = fetched.audios;
+        let [(input, key)] = audios.as_slice() else {
+            panic!("expected one audio source");
+        };
+        assert_eq!(key, "uuid:aud-1");
+        assert!(matches!(
+            input,
+            RawMediaInput::Deferred {
+                source: Some(MediaSource::InlineBytes(_)),
+                ..
+            }
+        ));
+
+        // The race: a concurrent put reclaims the fully-read entry.
+        let inline = shm
+            .put_or_inline(
+                "uuid:evictor",
+                entry(tensor_item(65_536), Arc::new(test_replacement())),
+                NonZeroUsize::MIN,
+            )
+            .data;
+        assert!(
+            !is_address_item(&inline),
+            "the oversize put falls back to inline"
+        );
+        assert!(!shm.is_cached("uuid:aud-1"));
+
+        // The lookup misses; the deferred source is fetched, decoded,
+        // preprocessed, and re-put under the same UUID key.
+        let prepared = info.prepare_audios(audios, Some(&shm)).await.unwrap();
+        assert_eq!(prepared.items.len(), 1);
+        assert_eq!(prepared.items[0].mm_hash, "uuid:aud-1");
+        assert!(is_address_item(&prepared.items[0].data));
+        assert!(shm.is_cached("uuid:aud-1"));
+
+        // The fallback produced the same replacement as an uncached prepare.
+        let control = {
+            let fetched = info
+                .fetch_raw_media(vec![part(wav_i16_mono(16_000, &[0; 1_600]))], None)
+                .await
+                .unwrap();
+            info.prepare_audios(fetched.audios, None).await.unwrap()
+        };
+        assert_eq!(
+            prepared.replacements[0].tokens,
+            control.replacements[0].tokens
+        );
+        assert!(!is_address_item(&control.items[0].data));
     }
 
     #[test]

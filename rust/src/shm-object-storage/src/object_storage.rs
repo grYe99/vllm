@@ -141,6 +141,22 @@ impl<Metadata> SingleWriterShmObjectStorage<Metadata> {
         self.touched.len()
     }
 
+    /// Simulate one engine worker having read the chunk for `key`, for tests.
+    ///
+    /// The Python receiver increments a chunk's reader count after each read;
+    /// unit tests use this to make a seeded entry reclaimable and exercise
+    /// eviction, which only happens when a put runs out of space.
+    #[cfg(feature = "test-util")]
+    pub fn simulate_reader_read(&mut self, key: &str) -> bool {
+        let Some(entry) = self.key_index.get(key) else {
+            return false;
+        };
+        let address = entry.address;
+        let count = self.ring_buffer.reader_count(address);
+        self.ring_buffer.write_payload(address, 0, &(count + 1).to_le_bytes());
+        true
+    }
+
     /// Sign the handle of a cached object so readers can verify it.
     pub fn get_signature(&self, key: &str) -> Option<[u8; 32]> {
         let entry = self.key_index.get(key)?;

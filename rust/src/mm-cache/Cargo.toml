@@ -17,5 +17,10 @@ vllm-shm-object-storage.workspace = true
 [dev-dependencies]
 rmpv.workspace = true
 
+[features]
+# Enable test-only helpers simulated by downstream crate tests
+# (vllm-shm-object-storage's mimic Python reader behavior).
+test-util = ["vllm-shm-object-storage/test-util"]
+
 [lints]
 workspace = true

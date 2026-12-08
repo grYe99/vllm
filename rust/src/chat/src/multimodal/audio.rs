@@ -90,11 +90,10 @@ mod tests {
     use vllm_engine_core_client::protocol::multimodal::{MmField, MmKwargValue};
     use vllm_tokenizer::test_utils::TestTokenizer;
 
-    use super::super::tests::from_context;
+    use super::super::tests::{AUDIO_PAD_ID, from_context, qwen3_asr_info, wav_i16_mono};
     use super::super::{MultimodalModelContext, TokenizerResolver, item};
     use super::*;
 
-    const AUDIO_PAD_ID: u32 = 151_676;
     const INKLING_AUDIO_MARKER_ID: u32 = 200_020;
     const INKLING_AUDIO_EMBED_ID: i32 = 200_053;
     const INKLING_AUDIO_SOFT_PLACEHOLDER: &str = "<|unused_200053|>";
@@ -138,48 +137,6 @@ mod tests {
         )
         .unwrap()
         .expect("Inkling multimodal support")
-    }
-
-    fn qwen3_asr_info() -> MultimodalModelInfo {
-        let context = MultimodalModelContext {
-            model_id: "Qwen/Qwen3-ASR-1.7B".to_string(),
-            model_type: Some("qwen3_asr".to_string()),
-            config: serde_json::json!({"model_type": "qwen3_asr"}),
-            tokenizer: TokenizerResolver(Arc::new(
-                TestTokenizer::new().with_regular_token("<|audio_pad|>", AUDIO_PAD_ID),
-            )),
-        };
-
-        from_context(
-            context,
-            PreProcessorConfig::default(),
-            PreProcessorConfig::default(),
-            PreProcessorConfig::default(),
-            HashMap::new(),
-        )
-        .unwrap()
-        .expect("Qwen3-ASR multimodal support")
-    }
-
-    fn wav_i16_mono(sample_rate: u32, samples: &[i16]) -> Vec<u8> {
-        let data_bytes = samples.len() as u32 * 2;
-        let mut bytes = Vec::new();
-        bytes.extend_from_slice(b"RIFF");
-        bytes.extend_from_slice(&(36 + data_bytes).to_le_bytes());
-        bytes.extend_from_slice(b"WAVEfmt ");
-        bytes.extend_from_slice(&16_u32.to_le_bytes());
-        bytes.extend_from_slice(&1_u16.to_le_bytes());
-        bytes.extend_from_slice(&1_u16.to_le_bytes());
-        bytes.extend_from_slice(&sample_rate.to_le_bytes());
-        bytes.extend_from_slice(&(sample_rate * 2).to_le_bytes());
-        bytes.extend_from_slice(&2_u16.to_le_bytes());
-        bytes.extend_from_slice(&16_u16.to_le_bytes());
-        bytes.extend_from_slice(b"data");
-        bytes.extend_from_slice(&data_bytes.to_le_bytes());
-        for sample in samples {
-            bytes.extend_from_slice(&sample.to_le_bytes());
-        }
-        bytes
     }
 
     #[test]

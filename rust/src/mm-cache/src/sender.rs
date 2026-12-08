@@ -212,6 +212,18 @@ impl<Entry: MmCacheEntry> MmProcessorShmCache<Entry> {
         self.inner.lock().cached_len()
     }
 
+    /// Simulate one engine worker having read the cached item for `hash`,
+    /// for tests. The receiver side runs in the Python engine's workers;
+    /// tests drive the chunk's reader count through this hook so a later
+    /// put can reclaim the entry, as it would in production.
+    #[cfg(feature = "test-util")]
+    pub fn simulate_reader_read(&self, hash: &str) -> bool {
+        if self.n_readers() == 0 {
+            return false;
+        }
+        self.inner.lock().simulate_reader_read(hash)
+    }
+
     fn n_readers(&self) -> u32 {
         self.n_readers.load(Ordering::Acquire)
     }
