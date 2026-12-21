@@ -6,7 +6,9 @@
 #   HEAD_VLLM_BIN=/path/to/head-venv/bin/vllm \
 #   MODEL=/qwen3-vl-8b bash run_serve_ab.sh
 #
-# Single-container overlay mode (when both share one vllm binary via pr46_hook/sitecustomize.py):
+# Single-container overlay mode (requires an environment that has
+# vllm.kernels.triton.fused_vit_rope.fused_vit_neox_rope installed while
+# keeping the pre-PR Qwen2_5_VisionAttention.forward unpatched):
 #   USE_OVERLAY_HOOK=1 MODEL=/qwen3-vl-8b bash run_serve_ab.sh
 set -euo pipefail
 
@@ -18,6 +20,12 @@ BASE_VLLM_BIN="${BASE_VLLM_BIN:-vllm}"
 HEAD_VLLM_BIN="${HEAD_VLLM_BIN:-vllm}"
 USE_OVERLAY_HOOK="${USE_OVERLAY_HOOK:-0}"
 OUT_CSV="${OUT_CSV:-/tmp/task5_serve_results.csv}"
+
+if [[ "$USE_OVERLAY_HOOK" != "1" && "$BASE_VLLM_BIN" == "$HEAD_VLLM_BIN" ]]; then
+    echo "ERROR: BASE_VLLM_BIN and HEAD_VLLM_BIN are identical ('$BASE_VLLM_BIN') with USE_OVERLAY_HOOK!=1 (would run an A/A test)." >&2
+    echo "Specify distinct BASE_VLLM_BIN and HEAD_VLLM_BIN, or enable USE_OVERLAY_HOOK=1." >&2
+    exit 1
+fi
 
 echo "round,version,req_s,out_tok_s,mean_ttft,p99_ttft,p99_itl" > "$OUT_CSV"
 
