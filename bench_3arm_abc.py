@@ -189,7 +189,11 @@ def run_vit_and_backend(model_path, device, dtype, backend_override=None):
         vit = Qwen3_VisionTransformer(
             vision_config=hf_cfg.vision_config, norm_eps=1e-6, quant_config=None, prefix="visual"
         ).to(device=device, dtype=dtype).eval()
-        print(f"\n================ BACKEND={vit.attn_backend} (override={backend_override}) ================")
+        print(f"\n================ BACKEND={vit.attn_backend.name} (requested={backend_override}) ================")
+        if backend_override is not None:
+            assert vit.attn_backend.name == backend_override, (
+                f"Expected backend {backend_override}, got {vit.attn_backend.name}"
+            )
 
         ws = []
         for sf in sorted(glob.glob(os.path.join(model_path, "*.safetensors"))):
@@ -232,12 +236,17 @@ def run_vit_and_backend(model_path, device, dtype, backend_override=None):
                     torch.cuda.synchronize()
                 copy_evs = [
                     e for e in prof.key_averages()
-                    if e.self_device_time_total > 0 and any(w in e.key.lower() for w in ["copy", "elementwise_kernel", "direct_copy", "memcpy"])
-                    and "rotary" not in e.key.lower() and "flash" not in e.key.lower()
+                    if e.self_device_time_total > 0
+                    and any(w in e.key.lower() for w in ["direct_copy", "memcpy", "copy_kernel"])
+                    and "rotary" not in e.key.lower()
+                    and "flash" not in e.key.lower()
                 ]
                 copy_cnt = sum(e.count for e in copy_evs)
                 copy_us = sum(e.self_device_time_total for e in copy_evs)
+                copy_names = "; ".join(f"{e.key} (calls={e.count})" for e in copy_evs)
                 print(f"| {vit.attn_backend.name} | {S} | {arm} | {t_rope:.1f} | {t_attn:.1f} | {t_comb:.1f} | {copy_cnt} ({copy_us:.1f} us) |")
+                if copy_names:
+                    print(f"    -> matched copy kernels: {copy_names}")
 
         # Task 2.2: Pure 27L ViT E2E x 3 alternating rounds
         print(f"\n--- Task 2.2: Pure 27L Qwen3-VL ViT E2E (3 alternating rounds, CUDA Graph + Cold-L2, {vit.attn_backend.name}) ---")
@@ -289,12 +298,8 @@ def main():
         audit_layout_and_kernels(device, dtype, apply_rot)
         run_task2_1(device, dtype, apply_rot)
 
-    run_vit_and_backend("/qwen3-vl-8b", device, dtype, backend_override=None)
-
-    try:
-        run_vit_and_backend("/qwen3-vl-8b", device, dtype, backend_override="FLASHINFER")
-    except Exception as e:
-        print(f"\n[FLASHINFER BACKEND UNAVAILABLE]: {type(e).__name__}: {e}")
+    run_vit_and_backend("/qwen3-vl-8b", device, dtype, backend_override="FLASH_ATTN")
+    run_vit_and_backend("/qwen3-vl-8b", device, dtype, backend_override="FLASHINFER")
 
 
 if __name__ == "__main__":
